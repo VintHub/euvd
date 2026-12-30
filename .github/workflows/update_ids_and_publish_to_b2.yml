@@ -1,0 +1,30 @@
+name: Update IDs and publish to B2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  update-ids:
+    uses: ./.github/workflows/sync.yaml
+
+  wait-60s:
+    needs: update-ids
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 60
+
+  deploy-to-b2:
+    needs: wait-60s
+    if: always()
+    uses: ./.github/workflows/b2-incremental.yml
+    secrets:
+      B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+      B2_ENDPOINT_URL: ${{ secrets.B2_ENDPOINT_URL }}
+      B2_BUCKET: ${{ secrets.B2_BUCKET }}

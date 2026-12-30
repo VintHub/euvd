@@ -1,0 +1,103 @@
+name: Sync all JSON Files to Backblaze B2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AWS CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y awscli
+
+      - name: Sync JSON files to B2 with targeted retries
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_RETRY_MODE: adaptive
+          AWS_MAX_ATTEMPTS: "10"
+          B2_ENDPOINT_URL: ${{ secrets.B2_ENDPOINT_URL }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          aws configure set default.s3.max_concurrent_requests 4
+          aws configure set default.s3.max_queue_size 100
+
+          fail_regex='upload failed:|download failed:|delete failed:|\bfailed\b|SlowDown|ServiceUnavailable|InternalError|RequestTimeout|IncompleteBody|BadDigest|Too Many Requests|Connection reset|Connection aborted|Connection refused|Broken pipe|Read timeout|Timed out|internal_error|service_unavailable|too_many_requests|\b(429|500|502|503|504)\b'
+
+          attempt=1
+          while true; do
+            echo "=== Full sync attempt ${attempt} ==="
+            set +e
+            aws s3 sync . "s3://${B2_BUCKET}" \
+              --endpoint-url "${B2_ENDPOINT_URL}" \
+              --size-only \
+              --delete \
+              --exclude "*" \
+              --exclude ".*" \
+              --exclude "*/.*" \
+              --include "*.json" \
+              --no-progress 2>&1 | tee sync.log
+            rc=${PIPESTATUS[0]}
+            set -e
+
+            # Extract source file paths from failed upload lines and retry only those files
+            awk -F'upload failed: | to s3://' '/upload failed:/ && $2 != "" {print $2}' sync.log \
+              | sed 's|^\./||' \
+              | sort -u > failed_files.txt
+
+            if [ -s failed_files.txt ]; then
+              echo "Retrying $(wc -l < failed_files.txt) failed file(s) individually..."
+              retry_pass=1
+              while [ -s failed_files.txt ]; do
+                : > retry_next.txt
+                while IFS= read -r rel_path; do
+                  [ -z "$rel_path" ] && continue
+                  if [ ! -f "$rel_path" ] && [ -f "./$rel_path" ]; then
+                    src_path="./$rel_path"
+                  else
+                    src_path="$rel_path"
+                  fi
+
+                  if ! aws s3 cp "$src_path" "s3://${B2_BUCKET}/${rel_path}" \
+                    --endpoint-url "${B2_ENDPOINT_URL}" \
+                    --no-progress; then
+                    echo "$rel_path" >> retry_next.txt
+                  fi
+                done < failed_files.txt
+
+                mv retry_next.txt failed_files.txt
+                if [ -s failed_files.txt ]; then
+                  sleep_sec=$((retry_pass * 5))
+                  [ "$sleep_sec" -gt 60 ] && sleep_sec=60
+                  echo "$(wc -l < failed_files.txt) file(s) still failing. Waiting ${sleep_sec}s before targeted retry..."
+                  sleep "$sleep_sec"
+                  retry_pass=$((retry_pass + 1))
+                fi
+              done
+            fi
+
+            has_other_errors=0
+            if grep -qiE "$fail_regex" sync.log; then
+              has_other_errors=1
+            fi
+
+            rm -f sync.log failed_files.txt retry_next.txt
+
+            if [ "$rc" -eq 0 ] && [ "$has_other_errors" -eq 0 ]; then
+              echo "Sync completed cleanly on attempt ${attempt}."
+              break
+            fi
+
+            sleep_sec=$((attempt * 5))
+            [ "$sleep_sec" -gt 60 ] && sleep_sec=60
+            echo "Attempt ${attempt} incomplete (exit=${rc}). Retrying in ${sleep_sec}s..."
+            sleep "$sleep_sec"
+            attempt=$((attempt + 1))
+          done

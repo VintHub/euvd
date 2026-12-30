@@ -1,0 +1,225 @@
+name: Incremental JSON Sync to B2
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      B2_KEY_ID:
+        required: true
+      B2_APPLICATION_KEY:
+        required: true
+      B2_ENDPOINT_URL:
+        required: true
+      B2_BUCKET:
+        required: true
+      GH_API_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AWS CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y awscli
+
+      - name: Get changed JSON files via GitHub API, deploy to B2, and commit timestamp
+        env:
+          GH_TOKEN: ${{ secrets.GH_API_TOKEN || github.token }}
+          REPO_FULL: ${{ github.repository }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_RETRY_MODE: adaptive
+          AWS_MAX_ATTEMPTS: "10"
+          B2_ENDPOINT_URL: ${{ secrets.B2_ENDPOINT_URL }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          set -euo pipefail
+
+          cleanup() {
+            rm -f changed_files.tmp files_to_deploy.txt pending_deploy.txt sync.log failed_files.txt retry_next.txt gh_body.tmp gh_hdr.tmp
+          }
+          trap 'echo "FAILED at line ${LINENO}: ${BASH_COMMAND}" >&2; cleanup' ERR
+          trap cleanup EXIT
+          cleanup
+
+          curl_gh() {
+            local url="$1"
+            local attempt=1
+            local max_attempts=10
+            local status retry_after
+
+            while true; do
+              : > gh_body.tmp
+              : > gh_hdr.tmp
+              status=$(curl -sS -w '%{http_code}' -D gh_hdr.tmp \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com${url}" -o gh_body.tmp) || status="000"
+
+              if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+                cat gh_body.tmp
+                return 0
+              fi
+
+              echo "GitHub API failed (HTTP ${status}, attempt ${attempt}/${max_attempts}): ${url}" >&2
+              head -c 500 gh_body.tmp >&2 || true
+              echo "" >&2
+
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+
+              retry_after=$(awk -F': ' 'tolower($1)=="retry-after"{gsub(/\r/,"",$2);print $2}' gh_hdr.tmp | tail -n1)
+              if [[ "$retry_after" =~ ^[0-9]+$ ]]; then
+                sleep "$retry_after"
+              else
+                sleep_sec=$((attempt * 5))
+                [ "$sleep_sec" -gt 60 ] && sleep_sec=60
+                sleep "$sleep_sec"
+              fi
+              attempt=$((attempt + 1))
+            done
+          }
+
+          LAST_TIMESTAMP=$(tr -d '[:space:]' < last_b2_sync_timestamp.txt 2>/dev/null || true)
+          if [ -z "$LAST_TIMESTAMP" ]; then
+            LAST_TIMESTAMP=$(date -u -d "1 day ago" +"%Y-%m-%dT%H:%M:%SZ")
+          fi
+          NEW_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          echo "Using LAST_TIMESTAMP=$LAST_TIMESTAMP"
+          echo "Querying GitHub API for $REPO_FULL"
+
+          : > changed_files.tmp
+          PAGE=1
+          while true; do
+            COMMITS_JSON=$(curl_gh "/repos/$REPO_FULL/commits?since=${LAST_TIMESTAMP}&per_page=100&page=${PAGE}")
+
+            SHAS=$(echo "$COMMITS_JSON" | jq -r '.[].sha? // empty')
+            if [ -z "$SHAS" ]; then
+              break
+            fi
+
+            for SHA in $SHAS; do
+              curl_gh "/repos/$REPO_FULL/commits/${SHA}" | \
+                jq -r '.files[]? | select(.status != "removed" and (.filename | endswith(".json"))) | .filename' \
+                >> changed_files.tmp
+            done
+
+            PAGE=$((PAGE + 1))
+          done
+
+          echo "Raw changed JSON entries: $(wc -l < changed_files.tmp)"
+          { grep -vE '(^|/)\.' changed_files.tmp 2>/dev/null || true; } \
+            | while IFS= read -r f; do
+                if [ -f "$f" ]; then
+                  printf '%s\n' "$f"
+                fi
+              done \
+            | sort -u > files_to_deploy.txt
+
+          echo "Files queued: $(wc -l < files_to_deploy.txt)"
+
+          if [ -s files_to_deploy.txt ]; then
+            aws configure set default.s3.max_concurrent_requests 4
+            aws configure --remove-attribute default.s3.max_queue_size 2>/dev/null || true
+
+            fail_regex='upload failed:|download failed:|delete failed:|\bfailed\b|SlowDown|ServiceUnavailable|InternalError|RequestTimeout|IncompleteBody|BadDigest|Too Many Requests|Connection reset|Connection aborted|Connection refused|Broken pipe|Read timeout|Timed out|internal_error|service_unavailable|too_many_requests|\b(429|500|502|503|504)\b'
+
+            cp files_to_deploy.txt pending_deploy.txt
+
+            attempt=1
+            while [ -s pending_deploy.txt ]; do
+              echo "=== Incremental B2 deploy attempt ${attempt} ($(wc -l < pending_deploy.txt) file(s)) ==="
+              : > sync.log
+              : > failed_files.txt
+
+              set +e
+              while IFS= read -r rel_path; do
+                [ -z "$rel_path" ] && continue
+                [ -f "$rel_path" ] || continue
+
+                if ! aws s3 cp "$rel_path" "s3://${B2_BUCKET}/${rel_path}" \
+                  --endpoint-url "${B2_ENDPOINT_URL}" \
+                  --no-progress 2>&1 | tee -a sync.log; then
+                  echo "$rel_path" >> failed_files.txt
+                fi
+              done < pending_deploy.txt
+              rc=$?
+              set -e
+
+              sort -u failed_files.txt -o failed_files.txt
+
+              if [ -s failed_files.txt ]; then
+                echo "Retrying $(wc -l < failed_files.txt) failed file(s) individually..."
+                retry_pass=1
+                while [ -s failed_files.txt ]; do
+                  : > retry_next.txt
+                  while IFS= read -r rel_path; do
+                    [ -z "$rel_path" ] && continue
+                    [ -f "$rel_path" ] || continue
+
+                    if ! aws s3 cp "$rel_path" "s3://${B2_BUCKET}/${rel_path}" \
+                      --endpoint-url "${B2_ENDPOINT_URL}" \
+                      --no-progress 2>&1 | tee -a sync.log; then
+                      echo "$rel_path" >> retry_next.txt
+                    fi
+                  done < failed_files.txt
+
+                  mv retry_next.txt failed_files.txt
+                  if [ -s failed_files.txt ]; then
+                    sleep_sec=$((retry_pass * 5))
+                    [ "$sleep_sec" -gt 60 ] && sleep_sec=60
+                    echo "$(wc -l < failed_files.txt) file(s) still failing. Waiting ${sleep_sec}s before targeted retry..."
+                    sleep "$sleep_sec"
+                    retry_pass=$((retry_pass + 1))
+                  fi
+                done
+              fi
+
+              has_other_errors=0
+              if grep -qiE "$fail_regex" sync.log; then
+                has_other_errors=1
+              fi
+
+              awk -F'upload failed: | to s3://' '/upload failed:/ && $2 != "" {print $2}' sync.log \
+                | sed 's|^\./||' \
+                | sort -u > pending_deploy.txt
+
+              if [ "$rc" -eq 0 ] && [ "$has_other_errors" -eq 0 ] && [ ! -s pending_deploy.txt ]; then
+                echo "Incremental B2 deploy completed cleanly on attempt ${attempt}."
+                break
+              fi
+
+              sleep_sec=$((attempt * 5))
+              [ "$sleep_sec" -gt 60 ] && sleep_sec=60
+              echo "Attempt ${attempt} incomplete (exit=${rc}, errors=${has_other_errors}). Retrying in ${sleep_sec}s..."
+              sleep "$sleep_sec"
+              attempt=$((attempt + 1))
+            done
+          else
+            echo "No new or modified JSON files since $LAST_TIMESTAMP."
+          fi
+
+          echo "$NEW_TIMESTAMP" > last_b2_sync_timestamp.txt
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add last_b2_sync_timestamp.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync: Updated last_b2_sync_timestamp.txt after B2 deploy"
+            git pull --rebase --autostash origin HEAD
+            git push
+          else
+            echo "No timestamp changes to commit."
+          fi

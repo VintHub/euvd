@@ -91,13 +91,19 @@ jobs:
             done
           }
 
-          LAST_TIMESTAMP=$(tr -d '[:space:]' < last_b2_sync_timestamp.txt 2>/dev/null || true)
-          if [ -z "$LAST_TIMESTAMP" ]; then
-            LAST_TIMESTAMP=$(date -u -d "1 day ago" +"%Y-%m-%dT%H:%M:%SZ")
-          fi
+          RAW_TIMESTAMP=$(tr -d '[:space:]' < last_b2_sync_timestamp.txt 2>/dev/null || true)
           NEW_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
-          echo "Using LAST_TIMESTAMP=$LAST_TIMESTAMP"
+          if [ -n "$RAW_TIMESTAMP" ]; then
+            if ! LAST_TIMESTAMP=$(date -u -d "${RAW_TIMESTAMP} - 2 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null); then
+              echo "Warning: could not parse timestamp '${RAW_TIMESTAMP}', falling back to 1 day ago." >&2
+              LAST_TIMESTAMP=$(date -u -d "1 day ago" +"%Y-%m-%dT%H:%M:%SZ")
+            fi
+          else
+            LAST_TIMESTAMP=$(date -u -d "1 day ago" +"%Y-%m-%dT%H:%M:%SZ")
+          fi
+
+          echo "Read timestamp=${RAW_TIMESTAMP:-<empty>}, querying GitHub API with since=${LAST_TIMESTAMP}"
           echo "Querying GitHub API for $REPO_FULL"
 
           : > changed_files.tmp
